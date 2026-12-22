@@ -239,6 +239,14 @@ _POS_DETALLE_RFC = dict(vendedor=2, fecha=3, cliente=4, telefono=6, correo=7, un
                         estatus=14, canal2=16, estatus_canal2=17, comentario_fi=18, canal3=19, estatus_canal3=20,
                         comentario_asesor=21, sale_u=22, monto=23, mensualidad=24, plazo=25, gap=27, accesorios=28,
                         factura=32, vin=33)
+# DETALLE desde dic 2026: el encabezado va en la fila 2 y se agrega «CANAL 3». Las columnas se ubican por su título, así
+# no se rompe si se recorren. Cada canal (OTRO, CANAL 2, CANAL 3) lleva su resultado en la columna de la derecha.
+_TITULOS_CANALES = dict(vendedor="VENDEDOR", fecha="FECHA", cliente="CLIENTE", telefono="TELEFONO", correo="CORREO",
+                        unidad="VERSION", anio="AÑO", folio="FOLIO", banco="BANCO", estatus="SOLICITUD",
+                        comentario_fi="COMENTARIOS F&I", sale_u=("SALE-IU", "SALE-U", "SALE_U", "SALE U"),
+                        monto="MAF AN", mensualidad="MENSUALIDAD", plazo="PLAZO", gap="GAP", accesorios="ACC",
+                        factura="# FACTURA", vin="SERIE")
+_CANALES = ("OTRO", "CANAL 2", "CANAL 3")
 # Formato de cierre mensual (CIERRE AGOSTO…)
 _POS_CIERRE = dict(vendedor=2, fecha=3, cliente=4, unidad=7, anio=8, telefono=10, banco=19, estatus=12,
                    comentario_fi=14, monto=15, folio=17, canal2=19, estatus_canal2=21, comentario_asesor=22,
@@ -251,10 +259,46 @@ def _formato(encabezado):
         if e[4] == "MODELO":
             return "DETALLE"
         if e[4] == "RFC":
-            return "DETALLE_RFC"
+            return "DETALLE_CANALES" if "CANAL 3" in e else "DETALLE_RFC"
         if e[4] == "PAGADA":
             return "CIERRE"
     return None
+
+
+def encabezado_fi(filas, maximo=10):
+    """(índice de la fila de títulos, formato) de una hoja de F&I; (None, None) si no lo es.
+    El encabezado puede no estar en la primera fila (en dic 2026 pasó a la 2)."""
+    for i, fila in enumerate(filas[:maximo]):
+        fmt = _formato(fila)
+        if fmt:
+            return i, fmt
+    return None, None
+
+
+def _posiciones_canales(encabezado):
+    """(posiciones 1-based por título, [posición de cada canal]) del formato DETALLE_CANALES."""
+    e = [norm(x) for x in encabezado]
+    pos = {}
+    for campo, titulos in _TITULOS_CANALES.items():
+        for t in (titulos,) if isinstance(titulos, str) else titulos:
+            if norm(t) in e:
+                pos[campo] = e.index(norm(t)) + 1
+                break
+    faltan = [c for c in ("banco", "estatus") if c not in pos]
+    if faltan:
+        raise ValueError("La Bitácora de F&I no trae la columna "
+                         + " ni ".join(f"«{_TITULOS_CANALES[c]}»" for c in faltan) + ".")
+    return pos, [e.index(c) + 1 for c in _CANALES if c in e]
+
+
+def _canal_principal(canales, banco, est):
+    """Índice del canal que va como «Canal 2». Con Banco «OTROS» es la financiera del resultado de la solicitud: la que
+    tiene ese mismo estatus o, si ninguna, la más avanzada. Con Cetelem u otro banco es la primera."""
+    if norm(banco) != "OTROS":
+        return 0
+    iguales = [i for i, (_, r) in enumerate(canales) if est and estatus(r) == est]
+    return iguales[0] if iguales else max(range(len(canales)),
+                                          key=lambda i: PRIORIDAD.get(estatus(canales[i][1]), -1))
 
 
 def registros_financiamiento(tablas):
@@ -264,13 +308,17 @@ def registros_financiamiento(tablas):
     for hoja, filas in tablas.items():
         if not filas:
             continue
-        fmt = _formato(filas[0])
+        i_enc, fmt = encabezado_fi(filas)
         if not fmt:
             continue
-        pos = {"DETALLE": _POS_DETALLE, "DETALLE_RFC": _POS_DETALLE_RFC}.get(fmt, _POS_CIERRE)
+        pos_canales = []
+        if fmt == "DETALLE_CANALES":
+            pos, pos_canales = _posiciones_canales(filas[i_enc])
+        else:
+            pos = {"DETALLE": _POS_DETALLE, "DETALLE_RFC": _POS_DETALLE_RFC}.get(fmt, _POS_CIERRE)
         usadas = 0
-        for n, fila in enumerate(filas[1:], start=2):
-            g = lambda k: fila[pos[k] - 1] if len(fila) >= pos[k] else None
+        for n, fila in enumerate(filas[i_enc + 1:], start=i_enc + 2):
+            g = lambda k: fila[pos[k] - 1] if k in pos and len(fila) >= pos[k] else None
             cliente = txt(g("cliente"))
             if not cliente:
                 continue
@@ -287,11 +335,19 @@ def registros_financiamiento(tablas):
             if fmt == "DETALLE_RFC" and txt(g("canal3")):          # tercera financiera: se deja en el comentario
                 extra = f"Canal 2: {txt(g('canal3'))} {txt(g('estatus_canal3')) or ''}".strip()
                 com_fi = f"{com_fi}; {extra}" if com_fi else extra
+            canal2, estatus_canal2 = txt(g("canal2")), txt(g("estatus_canal2"))
+            canales = [(txt(fila[p - 1]), txt(fila[p]) if len(fila) > p else None)
+                       for p in pos_canales if len(fila) >= p and txt(fila[p - 1])]
+            if canales:                                            # las demás financieras se dejan en el comentario
+                canal2, estatus_canal2 = canales.pop(_canal_principal(canales, banco, estatus(g("estatus"))))
+                if canales:
+                    extra = "Otras financieras: " + ", ".join(f"{c} {r or ''}".strip() for c, r in canales)
+                    com_fi = f"{com_fi}; {extra}" if com_fi else extra
             out.append(dict(
                 origen=f"{hoja} fila {n}", fecha=fecha, folio=to_folio(g("folio")), cliente=cliente,
                 telefono=to_phone(g("telefono")), correo=mail(g("correo")), vendedor=txt(g("vendedor")),
                 unidad=txt(g("unidad")), anio=int(anio) if isinstance(anio, (int, float)) and 2000 < anio < 2100 else None,
-                banco=banco, estatus=estatus(g("estatus")), canal2=txt(g("canal2")), estatus_canal2=txt(g("estatus_canal2")),
+                banco=banco, estatus=estatus(g("estatus")), canal2=canal2, estatus_canal2=estatus_canal2,
                 plazo=to_num(g("plazo")), mensualidad=to_num(g("mensualidad")), monto=to_num(g("monto")),
                 sale_u=norm(g("sale_u")) if norm(g("sale_u")) in ("SI", "NO") else None,
                 comentario_fi=com_fi, comentario_asesor=txt(g("comentario_asesor")),

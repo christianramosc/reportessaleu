@@ -62,11 +62,11 @@ def tipo(nombre, datos):
         from cuadres.polizas_excel import es_excel_polizas
         if es_excel_polizas(wb):
             return "polizas"
-        from cuadres.fuentes import _formato
+        from cuadres.fuentes import encabezado_fi
         encontrado = None
         for ws in wb.worksheets:
             filas = [list(f) for f, _ in zip(ws.iter_rows(values_only=True), range(15))]
-            if filas and _formato(filas[0]):
+            if encabezado_fi(filas)[1]:
                 return "fi"
             t = _tipo_filas(filas)
             if t and not encontrado:
